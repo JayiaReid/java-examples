@@ -1,0 +1,490 @@
+
+import argparse
+import csv
+import json
+import math
+import re
+import subprocess
+import random
+
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent
+CACHE = ROOT / "processed_results"
+
+# Raw timestamp columns from the application CSV
+C = "application_sql_created_at"
+D = "system_sql_created_at"
+E = "application_insert_confirmed"
+F = "application_redis_observation_start"
+G = "system_redis_ingested_at"
+H = "application_target_db_observed"
+
+# Calculated columns previously calculated in Excel
+DELTAS = {
+    "insert_to_sql_created": (D, C),
+    "sql_created_to_confirmed": (E, D),
+    "sql_processing": (E, C),
+    "rdi_processing": (G, E),
+    "rdi_target_delay": (H, G),
+    "target_read": (H, E)
+}
+
+# Main performance metrics and their mode bucket sizes
+METRICS = {
+    "sql_processing": (
+        "SQL Insert Processing Time", 10
+    ),
+    "rdi_processing": (
+        "RDI Processing Time", 100
+    ),
+    "rdi_target_delay": (
+        "RDI-to-Target DB Read Delay", 10
+    ),
+    "target_read": (
+        "Target DB Read Time", 100
+    )
+}
+
+
+# --------------------------------------------------
+# Statistical calculations
+# --------------------------------------------------
+
+# Keep running totals instead of storing every record
+# in memory. This allows large CSV files to be processed.
+class Stats:
+
+    def __init__(self):
+        self.n = 0
+        self.total = 0
+        self.squares = 0
+        self.lo = None
+        self.hi = None
+
+    def add(self, x):
+
+        self.n += 1
+        self.total += x
+        self.squares += x * x
+
+        self.lo = x if self.lo is None else min(self.lo, x)
+        self.hi = x if self.hi is None else max(self.hi, x)
+
+    def result(self):
+
+        average = None
+        std_dev = None
+
+        if self.n > 0:
+            average = self.total / self.n
+
+        # Sample standard deviation (Excel STDEV.S)
+        if self.n > 1:
+            variance = (
+                self.n * self.squares - self.total ** 2
+            ) / (self.n * (self.n - 1))
+
+            std_dev = math.sqrt(variance)
+
+        return {
+            "n": self.n,
+            "avg": average,
+            "std": std_dev,
+            "min": self.lo,
+            "max": self.hi
+        }
+
+
+# Convert raw timestamp values into integers.
+# Missing timestamps are excluded from calculations.
+def timestamp(value):
+
+    if value is None:
+        return None
+
+    if value.strip().lower() in ("", "null", "n/a", "none"):
+        return None
+
+    value = int(value)
+
+    return value if value > 0 else None
+
+
+# --------------------------------------------------
+# Analyze a completed performance test
+# --------------------------------------------------
+
+def analyze(path, rate, batch):
+
+    stats = {
+        metric: Stats()
+        for metric in DELTAS
+    }
+
+    hist = {
+        metric: Counter()
+        for metric in METRICS
+    }
+
+    counts = Counter()
+
+    windows = defaultdict(
+        lambda: {
+            metric: Stats()
+            for metric in METRICS
+        }
+    )
+
+    sample = []
+    rng = random.Random(42)
+
+    seen = 0
+    origin = None
+    volume = 0
+
+    print(f"Analyzing test rate: {rate:,} records/sec")
+    print(f"Reading file: {path.name}")
+
+    # Read the CSV one record at a time.
+    with path.open(
+        encoding="utf-8-sig",
+        newline=""
+    ) as file:
+
+        reader = csv.DictReader(file)
+
+        for volume, row in enumerate(reader, 1):
+
+            status = row["status"].strip()
+            counts[status] += 1
+
+            start = timestamp(row[C])
+
+            if start is not None:
+                origin = (
+                    start if origin is None
+                    else min(origin, start)
+                )
+
+            # Only calculate latency statistics for
+            # successfully observed records.
+            if status == "OBSERVED":
+
+                ts = {
+                    column: timestamp(row[column])
+                    for column in (C, D, E, G, H)
+                }
+
+                # Calculate all six timestamp deltas.
+                values = {}
+
+                for metric, (end, begin) in DELTAS.items():
+
+                    if (
+                        ts[end] is not None
+                        and ts[begin] is not None
+                    ):
+                        values[metric] = ts[end] - ts[begin]
+
+                    else:
+                        values[metric] = None
+
+                # Update running statistics and histograms.
+                for metric, value in values.items():
+
+                    if value is None:
+                        continue
+
+                    stats[metric].add(value)
+
+                    if metric in METRICS:
+
+                        width = METRICS[metric][1]
+
+                        bucket = (value // width) * width
+
+                        hist[metric][bucket] += 1
+
+                        # Group records into one-minute windows.
+                        if start is not None:
+
+                            minute = start // 60000
+
+                            windows[minute][metric].add(value)
+
+                # Keep a representative sample for scatter plots.
+                # Statistics above still use all observed records.
+                if values["target_read"] is not None:
+
+                    seen += 1
+
+                    point = [
+                        volume,
+                        start,
+                        values["target_read"]
+                    ]
+
+                    if len(sample) < 5000:
+                        sample.append(point)
+
+                    else:
+                        index = rng.randrange(seen)
+
+                        if index < 5000:
+                            sample[index] = point
+
+            # Display progress for large test files.
+            if volume % 1000000 == 0:
+
+                print(
+                    f"{volume:,} records processed",
+                    flush=True
+                )
+
+    # Finalize statistical calculations.
+    result = {
+        metric: stat.result()
+        for metric, stat in stats.items()
+    }
+
+    # Identify the most frequently occurring mode bucket.
+    for metric, histogram in hist.items():
+
+        bucket = (
+            max(
+                histogram,
+                key=lambda key: (histogram[key], -key)
+            )
+            if histogram else None
+        )
+
+        width = METRICS[metric][1]
+
+        result[metric]["mode"] = (
+            f"{bucket}-{bucket + width - 1}"
+            if bucket is not None else None
+        )
+
+    # Prepare time-series results.
+    time_series = []
+
+    if origin is not None:
+
+        for minute, metrics in sorted(windows.items()):
+
+            time_series.append([
+                minute - origin // 60000,
+                {
+                    metric: stat.result()
+                    for metric, stat in metrics.items()
+                }
+            ])
+
+    print(f"Finished processing {volume:,} records")
+
+    return {
+        "rate": rate,
+        "batch": batch,
+        "volume": volume,
+        "status": dict(counts),
+        "stats": result,
+        "hist": {
+            metric: sorted(histogram.items())
+            for metric, histogram in hist.items()
+        },
+        "windows": time_series,
+        "sample": sorted(sample),
+        "origin": origin
+    }
+
+
+# --------------------------------------------------
+# Prepare results for Excel
+# --------------------------------------------------
+
+def prepare_report():
+
+    # Load previously calculated results so that older
+    # CSV files do not need to be processed again.
+    results = sorted(
+        (
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in CACHE.glob("rate_*.json")
+        ),
+        key=lambda result: result["rate"]
+    )
+
+    for result in results:
+
+        result["chart_hist"] = {}
+
+        for metric, (_, width) in METRICS.items():
+
+            buckets = result["hist"][metric]
+            merged = Counter()
+
+            if buckets:
+
+                # Reduce the number of chart categories for
+                # large distributions. This does not change
+                # the original mode or statistical results.
+                span = (
+                    buckets[-1][0]
+                    - buckets[0][0]
+                    + width
+                )
+
+                step = width * max(
+                    1,
+                    math.ceil(span / (width * 200))
+                )
+
+                for bucket, count in buckets:
+
+                    new_bucket = (bucket // step) * step
+
+                    merged[new_bucket] += count
+
+                result["chart_hist"][metric] = [
+                    [f"{bucket} to {bucket + step - 1}", count]
+                    for bucket, count in sorted(merged.items())
+                ]
+
+            else:
+                result["chart_hist"][metric] = []
+
+        # Full histograms remain in the individual cache files.
+        del result["hist"]
+
+    payload = CACHE / "excel_report.json"
+
+    payload.write_text(
+        json.dumps(results, allow_nan=False),
+        encoding="utf-8"
+    )
+
+    return payload
+
+
+# --------------------------------------------------
+# Main execution
+# --------------------------------------------------
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="RDI Performance Test Analysis"
+    )
+
+    parser.add_argument(
+        "csv",
+        type=Path,
+        nargs="?"
+    )
+
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=1
+    )
+
+    parser.add_argument(
+        "--workbook",
+        type=Path,
+        help="Existing Excel workbook"
+    )
+
+    args = parser.parse_args()
+
+    CACHE.mkdir(exist_ok=True)
+
+    # Automatically find the existing Excel workbook.
+    candidates = [
+        path for path in ROOT.glob("*.xlsx")
+        if not path.name.startswith("~$")
+    ]
+
+    if args.workbook:
+        workbook = args.workbook.resolve()
+
+    elif len(candidates) == 1:
+        workbook = candidates[0]
+
+    else:
+        parser.error(
+            'Specify the workbook using '
+            '--workbook "filename.xlsx"'
+        )
+
+    if not workbook.is_file():
+        parser.error("Workbook not found")
+
+    # Process a new CSV if one was provided.
+    if args.csv:
+
+        match = re.fullmatch(
+            r"rate_(\d+)",
+            args.csv.stem
+        )
+
+        if not match:
+            parser.error(
+                "Name the CSV rate_1000.csv, for example"
+            )
+
+        rate = int(match.group(1))
+
+        result = analyze(
+            args.csv,
+            rate,
+            args.batch
+        )
+
+        # Save the completed analysis for future reports.
+        destination = CACHE / f"rate_{rate}.json"
+        temporary = destination.with_suffix(".tmp")
+
+        temporary.write_text(
+            json.dumps(result, allow_nan=False),
+            encoding="utf-8"
+        )
+
+        temporary.replace(destination)
+
+    if not list(CACHE.glob("rate_*.json")):
+        parser.error("No completed tests to report")
+
+    # Combine current and previously processed results.
+    payload = prepare_report()
+
+    print("Updating Excel workbook...")
+
+    # Use PowerShell to communicate with installed Excel.
+    subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(ROOT / "generate_excel.ps1"),
+            "-WorkbookPath",
+            str(workbook),
+            "-ResultsPath",
+            str(payload)
+        ],
+        check=True
+    )
+
+    print(f"Updated workbook: {workbook.name}")
+    print("Analysis complete.")
+
+
+if __name__ == "__main__":
+    main()
