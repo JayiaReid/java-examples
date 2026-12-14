@@ -1,0 +1,159 @@
+"""Process one completed RDI CSV and rebuild the cumulative Excel report."""
+import argparse
+import json
+import math
+import re
+from pathlib import Path
+
+import polars as pl
+import xlsxwriter
+
+ROOT = Path(__file__).resolve().parent
+CACHE = ROOT / 'processed_results'
+REPORT = ROOT / 'RDI_Performance_Analysis.xlsx'
+METRICS = {
+    'sql_processing': ('SQL Insert Processing Time', 10),
+    'rdi_processing': ('RDI Processing Time', 100),
+    'rdi_target_delay': ('RDI-to-Target DB Read Delay', 10),
+    'target_read': ('Target DB Read Time', 100),
+}
+C = 'application_sql_created_at'
+D = 'system_sql_created_at'
+E = 'application_insert_confirmed'
+F = 'application_redis_observation_start'
+G = 'system_redis_ingested_at'
+H = 'application_target_db_observed'
+DELTAS = {
+    'insert_to_sql_created': (D, C),
+    'sql_created_to_confirmed': (E, D),
+    'sql_processing': (E, C),
+    'rdi_processing': (G, E),
+    'rdi_target_delay': (H, G),
+    'target_read': (H, E),
+}
+
+def collect(query):
+    return query.collect(engine='streaming')
+
+
+def analyze(path, rate, batch):
+    raw = pl.scan_csv(path, schema_overrides={c: pl.Int64 for c in [C,D,E,F,G,H]},
+                      null_values=['NULL','null','N/A'], row_index_name='record_order')
+    counts = collect(raw.group_by('status').agg(pl.len().alias('count'))).to_dicts()
+    volume = sum(x['count'] for x in counts)
+    origin = collect(raw.select(pl.col(C).min())).item()
+    # Match the observed-record latency analysis; retain all status counts separately.
+    data = raw.filter(pl.col('status') == 'OBSERVED').with_columns([
+        pl.when((pl.col(a)>0) & (pl.col(b)>0)).then(pl.col(a)-pl.col(b))
+        .otherwise(None).alias(m) for m,(a,b) in DELTAS.items()
+    ])
+    expr = []
+    for m in METRICS:
+        x = pl.col(m)
+        for suffix, agg in [('avg',x.mean()),('std',x.std(ddof=1)),('min',x.min()),('max',x.max()),('n',x.count())]:
+            expr.append(agg.alias(f'{m}_{suffix}'))
+    stats = collect(data.select(expr)).row(0,named=True)
+    histograms = {}
+    for m,(_,width) in METRICS.items():
+        hist = collect(data.filter(pl.col(m).is_not_null()).group_by(
+            ((pl.col(m)//width)*width).alias('bucket')).agg(pl.len().alias('count')).sort('bucket')).to_dicts()
+        histograms[m] = hist
+        best = max(hist,key=lambda x:(x['count'],-x['bucket'])) if hist else None
+        stats[f'{m}_mode'] = f"{best['bucket']}-{best['bucket']+width-1}" if best else None
+    windows = []
+    if origin is not None:
+        windows = collect(data.filter(pl.col(C).is_not_null()).group_by(
+            ((pl.col(C)-origin)//60000).alias('minute')).agg(
+            [pl.len().alias('count')] + [agg.alias(f'{m}_{suffix}') for m in METRICS for suffix,agg in [('avg',pl.col(m).mean()),('max',pl.col(m).max())]]
+        ).sort('minute')).to_dicts()
+    stride = max(1,math.ceil(volume/5000))
+    sample = collect(data.filter(pl.col('record_order')%stride==0).select('record_order',C,*METRICS)).to_dicts()
+    return dict(rate=rate,batch=batch,volume=volume,status=counts,stats=stats,histograms=histograms,windows=windows,sample=sample,origin=origin)
+
+
+def report():
+    results = sorted([json.loads(p.read_text()) for p in CACHE.glob('rate_*.json')],key=lambda x:x['rate'])
+    temp = REPORT.with_name('RDI_Performance_Analysis.tmp.xlsx')
+    with xlsxwriter.Workbook(temp) as wb:
+        summary = wb.add_worksheet('Summary of Metrics')
+        charts = wb.add_worksheet('Metrics Charts')
+        quality = wb.add_worksheet('Record Counts')
+        head = wb.add_format({'bold':True,'bg_color':'#D9E5F0','border':1,'text_wrap':True,'align':'center'})
+        num = wb.add_format({'num_format':'0.00','border':1})
+        summary.freeze_panes(2,4)
+        summary.set_column(0,3,15); summary.set_column(4,23,17)
+        summary.write_row(1,0,['Test #','Rate','Batch','Volume'],head)
+        quality.write_row(0,0,['Rate','Status','Count'],head)
+        qrow=1
+        for i,(m,(label,_)) in enumerate(METRICS.items()):
+            col=4+5*i
+            summary.merge_range(0,col,0,col+4,label+' (ms)',head)
+            summary.write_row(1,col,['Average','Standard Deviation','Minimum','Maximum','Mode'],head)
+        for r,result in enumerate(results,2):
+            summary.write_row(r,0,[r-1,result['rate'],result['batch'],result['volume']])
+            for i,m in enumerate(METRICS):
+                summary.write_row(r,4+5*i,[result['stats'][f'{m}_{s}'] for s in ['avg','std','min','max','mode']],num)
+            for status in result['status']:
+                quality.write_row(qrow,0,[result['rate'],status['status'],status['count']]); qrow+=1
+        for offset,title,pos in [(0,'Average Latency by Processing Rate','B2'),(1,'Latency Variability by Processing Rate','L2')]:
+            chart=wb.add_chart({'type':'line'})
+            for i,(m,(label,_)) in enumerate(METRICS.items()):
+                col=4+5*i+offset
+                chart.add_series({'name':label,'categories':['Summary of Metrics',2,1,len(results)+1,1],'values':['Summary of Metrics',2,col,len(results)+1,col],'y2_axis':i in (0,2),'marker':{'type':'circle','size':4}})
+            chart.set_title({'name':title}); chart.set_x_axis({'name':'Rate (records/sec)'})
+            chart.set_y_axis({'name':'RDI / Target Read (ms)'}); chart.set_y2_axis({'name':'SQL / RDI-to-Target Delay (ms)'})
+            chart.set_size({'width':620,'height':340}); charts.insert_chart(pos,chart)
+        for j,result in enumerate(results):
+            rate=result['rate']; name=f'Data {rate}'; ws=wb.add_worksheet(name)
+            ws.set_column(0,24,16)
+            base=22+j*66
+            charts.write(base-1,1,f'Rate: {rate:,} records/sec',head)
+            for i,(m,(label,width)) in enumerate(METRICS.items()):
+                col=i*3; hist=result['histograms'][m]
+                ws.write_row(0,col,[label+' bucket','Count'],head)
+                # Excel worksheet capacity; summary/mode still uses every bucket.
+                if len(hist)>1048575:
+                    print(f'Skipping oversized histogram chart for {rate}: {m}')
+                    continue
+                for k,b in enumerate(hist,1): ws.write_row(k,col,[f"{b['bucket']}-{b['bucket']+width-1}",b['count']])
+                if hist:
+                    ch=wb.add_chart({'type':'column'}); ch.add_series({'name':label,'categories':[name,1,col,len(hist),col],'values':[name,1,col+1,len(hist),col+1],'gap':0})
+                    ch.set_title({'name':label+' Distribution'}); ch.set_x_axis({'name':'Latency bucket (ms)'}); ch.set_y_axis({'name':'Records'}); ch.set_legend({'none':True}); ch.set_size({'width':600,'height':300})
+                    charts.insert_chart(base+(i//2)*16,1+(i%2)*10,ch)
+            windows=result['windows']; sample=result['sample']
+            ws.write_row(0,13,['Minute']+[f'{m}_{s}' for m in METRICS for s in ['avg','max']],head)
+            for k,w in enumerate(windows[:1048575],1): ws.write_row(k,13,[w['minute']]+[w[f'{m}_{s}'] for m in METRICS for s in ['avg','max']])
+            ws.write_row(0,23,['Record order','Elapsed seconds',*METRICS],head)
+            for k,s in enumerate(sample,1):
+                elapsed=(s[C]-result['origin'])/1000 if s[C] is not None and result['origin'] is not None else None
+                ws.write_row(k,23,[s['record_order']+1,elapsed,*[s[m] for m in METRICS]])
+            if windows:
+                ch=wb.add_chart({'type':'line'})
+                for col,label in [(20,'Average'),(21,'Maximum')]: ch.add_series({'name':label,'categories':[name,1,13,min(len(windows),1048575),13],'values':[name,1,col,min(len(windows),1048575),col]})
+                ch.set_title({'name':'Target DB Read Time by Minute'}); ch.set_y_axis({'name':'Latency (ms)'}); ch.set_x_axis({'name':'Elapsed minute'}); ch.set_size({'width':600,'height':300}); charts.insert_chart(base+32,1,ch)
+            if sample:
+                for col,title,pos in [(23,'Target DB Read Time by Record Order', (base+32,11)),(24,'Target DB Read Time by Timestamp',(base+48,1))]:
+                    ch=wb.add_chart({'type':'scatter'}); ch.add_series({'name':'Target DB Read','categories':[name,1,col,len(sample),col],'values':[name,1,28,len(sample),28],'marker':{'type':'circle','size':2}})
+                    ch.set_title({'name':title}); ch.set_x_axis({'name':'Record order' if col==23 else 'Elapsed seconds'}); ch.set_y_axis({'name':'Latency (ms)'}); ch.set_legend({'none':True}); ch.set_size({'width':600,'height':300}); charts.insert_chart(*pos,ch)
+    temp.replace(REPORT)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('csv',type=Path,nargs='?')
+    parser.add_argument('--batch',type=int,default=1)
+    args=parser.parse_args()
+    CACHE.mkdir(exist_ok=True)
+    if args.csv:
+        match=re.fullmatch(r'rate_(\d+)',args.csv.stem)
+        if not match: parser.error('Use a filename such as rate_1000.csv')
+        rate=int(match.group(1))
+        print(f'Analyzing {args.csv} ...',flush=True)
+        result=analyze(args.csv,rate,args.batch)
+        path=CACHE/f'rate_{rate}.json'; tmp=path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(result,allow_nan=False)); tmp.replace(path)
+    if not list(CACHE.glob('rate_*.json')): parser.error('No processed results yet')
+    report()
+    print(f'Report ready: {REPORT}')
+
+if __name__=='__main__': main()
