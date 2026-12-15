@@ -1,3 +1,15 @@
+for volume, row in enumerate(reader, 1):
+
+    # Skip blank or incomplete rows.
+    raw_status = row.get("status")
+
+    if raw_status is None or not raw_status.strip():
+        continue
+
+    status = raw_status.strip()
+    counts[status] += 1
+
+
 """Process one completed RDI CSV and rebuild the cumulative Excel report."""
 import argparse
 import json
