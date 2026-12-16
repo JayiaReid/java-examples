@@ -1,32 +1,162 @@
+Perfect. I can now see the exact column names. We’ll use four metrics and ignore sql_created_to_application_confirmed_time, as requested.
 
-Requirements
-[ ] Java or Golang application
-[ ] Containerization application (optional)
-[ ] NOTE: if not deployed on OpenShift there is additional network latency
-[ ] Please containerize for final performance testing results
-[ ] Connect to Azure SQL Server database using SPN
-[x] Connect to Redis database
+Your workflow will be:
 
-Test Requirements
+* Create/update GetStats.
+* Create a RateSummary query that calls it four times.
+* Load the summary into Excel.
+* Build your charts from the summary.
 
-INSERT records
-[x] Publish X amount of messages
-[x] Check when messages appear on Redis cache
-[x] Get average time difference of updates
+1. Full GetStats code
 
-UPDATE records
-[x] Update messages from TEST 1
-[x] Check average time it took to update the messages
+Select your existing GetStats query → Home → Advanced Editor → replace everything with this:
 
-DELETE records
-[ ] Delete specific messages
-[ ] Check average time it took for record to delete from Redis
+(values as list, bucketWidth as number) as record =>
+let
+    CleanValues =
+        List.Buffer(
+            List.RemoveNulls(
+                List.Transform(
+                    values,
+                    each try Number.From(_) otherwise null
+                )
+            )
+        ),
+    N = List.Count(CleanValues),
+    AverageValue =
+        if N = 0 then null else List.Average(CleanValues),
+    MaximumValue =
+        if N = 0 then null else List.Max(CleanValues),
+    MinimumValue =
+        if N = 0 then null else List.Min(CleanValues),
+    PopulationStdDev =
+        if N = 0 then null
+        else
+            let
+                Mean = List.Average(CleanValues),
+                SquaredDifferences =
+                    List.Transform(
+                        CleanValues,
+                        each Number.Power(_ - Mean, 2)
+                    )
+            in
+                Number.Sqrt(List.Average(SquaredDifferences)),
+    Buckets =
+        List.Transform(
+            CleanValues,
+            each Number.RoundDown(_ / bucketWidth) * bucketWidth
+        ),
+    BucketTable =
+        if N = 0 then
+            #table({"Bucket", "Count"}, {})
+        else
+            Table.Group(
+                Table.FromList(
+                    Buckets,
+                    Splitter.SplitByNothing(),
+                    {"Bucket"}
+                ),
+                {"Bucket"},
+                {{"Count", each Table.RowCount(_), Int64.Type}}
+            ),
+    ModeResult =
+        if Table.IsEmpty(BucketTable) then null
+        else
+            let
+                HighestCount = List.Max(BucketTable[Count]),
+                MostFrequent =
+                    Table.SelectRows(
+                        BucketTable,
+                        each [Count] = HighestCount
+                    ),
+                LowestMode = List.Min(MostFrequent[Bucket])
+            in
+                Text.From(LowestMode) & "-" &
+                Text.From(LowestMode + bucketWidth - 1),
+    Result = [
+        Average = AverageValue,
+        Mode = ModeResult,
+        StdDev = PopulationStdDev,
+        Maximum = MaximumValue,
+        Minimum = MinimumValue,
+        RecordCount = N
+    ]
+in
+    Result
 
-PIPELINE
-- Create new table and pipeline that has significant data transformations, etc using JMESPATH operations
-- Add new fields, manipulate fields before and after, etc
-- Test difference between hash and json
-- RDI RESET
-- Wipe out database and insert X amount of data
-- Trigger RDI reset and cache reset (ie. delete keys manually)
-- BATCH INSERT/DELETE/UPDATE
+Click Done. This calculates population standard deviation and uses your bucket widths to calculate the mode.
+
+2. Create your RateSummary query
+
+* Select Home → New Source → Blank Query.
+* Rename it RateSummary.
+* Select Home → Advanced Editor.
+* Replace everything with this:
+
+let
+    Source = #"7610e42e-1000-metrics",
+    Summary =
+        Table.FromRecords({
+            [Metric = "SQL Processing Time"] &
+                GetStats(Source[sql_processing_time], 10),
+            [Metric = "RDI Processing Time"] &
+                GetStats(Source[rdi_processing_time], 100),
+            [Metric = "RDI to Target DB Observation Delay"] &
+                GetStats(Source[delta_rdi_ingested_target_db_observed], 10),
+            [Metric = "Target DB Read Time"] &
+                GetStats(Source[target_db_read_time], 100)
+        }),
+    Reordered =
+        Table.ReorderColumns(
+            Summary,
+            {
+                "Metric",
+                "Average",
+                "Mode",
+                "StdDev",
+                "Maximum",
+                "Minimum",
+                "RecordCount"
+            }
+        )
+in
+    Reordered
+
+Click Done.
+
+If your main query has a slightly different name, change only the name on the Source line to match the Queries panel.
+
+3. Expected output
+
+Your RateSummary query should produce this table:
+
+Metric	Average	Mode	StdDev	Maximum	Minimum	RecordCount
+SQL Processing Time	Calculated	Calculated	Calculated	Calculated	Calculated	Calculated
+RDI Processing Time	Calculated	Calculated	Calculated	Calculated	Calculated	Calculated
+RDI to Target DB Observation Delay	Calculated	Calculated	Calculated	Calculated	Calculated	Calculated
+Target DB Read Time	Calculated	Calculated	Calculated	Calculated	Calculated	Calculated
+
+The mode is displayed as a bucket range (for example, 20-29).
+
+4. Load the summary into Excel
+
+Once the table appears correctly:
+
+* Select Home → Close & Load To.
+* Choose Table.
+* Choose New Worksheet.
+* Click OK.
+
+You now have a compact summary table in Excel, rather than loading all your raw records into a worksheet.
+
+5. Charts we’ll create from this table
+
+* Average latency: Average by metric.
+* Latency variability: StdDev by metric.
+* Maximum latency: Maximum by metric.
+
+We’ll create the distribution and over-time charts separately because they need their own grouped data.
+
+Important: This setup is for one test file/rate at a time. Once it works, we’ll extend the summary to include your other test rates.
+
+Start by pasting both code blocks and checking whether RateSummary produces the four rows. Send me a screenshot of the result before loading it.
