@@ -1,490 +1,292 @@
+Excel performance analysis – step-by-step guide
 
-import argparse
-import csv
-import json
-import math
-import re
-import subprocess
-import random
+The goal is to process each test CSV, calculate the latency metrics, and update your Excel summary and charts without loading millions of records into Excel worksheets.
 
-from collections import Counter, defaultdict
-from pathlib import Path
+1. Create your Power Query function
 
+* Open Excel → Data → Get Data → From Other Sources → Blank Query.
+* Select Advanced Editor.
+* Rename the query GetStats.
+* Replace the contents with:
 
-# --------------------------------------------------
-# Configuration
-# --------------------------------------------------
-
-ROOT = Path(__file__).resolve().parent
-CACHE = ROOT / "processed_results"
-
-# Raw timestamp columns from the application CSV
-C = "application_sql_created_at"
-D = "system_sql_created_at"
-E = "application_insert_confirmed"
-F = "application_redis_observation_start"
-G = "system_redis_ingested_at"
-H = "application_target_db_observed"
-
-# Calculated columns previously calculated in Excel
-DELTAS = {
-    "insert_to_sql_created": (D, C),
-    "sql_created_to_confirmed": (E, D),
-    "sql_processing": (E, C),
-    "rdi_processing": (G, E),
-    "rdi_target_delay": (H, G),
-    "target_read": (H, E)
-}
-
-# Main performance metrics and their mode bucket sizes
-METRICS = {
-    "sql_processing": (
-        "SQL Insert Processing Time", 10
-    ),
-    "rdi_processing": (
-        "RDI Processing Time", 100
-    ),
-    "rdi_target_delay": (
-        "RDI-to-Target DB Read Delay", 10
-    ),
-    "target_read": (
-        "Target DB Read Time", 100
-    )
-}
-
-
-# --------------------------------------------------
-# Statistical calculations
-# --------------------------------------------------
-
-# Keep running totals instead of storing every record
-# in memory. This allows large CSV files to be processed.
-class Stats:
-
-    def __init__(self):
-        self.n = 0
-        self.total = 0
-        self.squares = 0
-        self.lo = None
-        self.hi = None
-
-    def add(self, x):
-
-        self.n += 1
-        self.total += x
-        self.squares += x * x
-
-        self.lo = x if self.lo is None else min(self.lo, x)
-        self.hi = x if self.hi is None else max(self.hi, x)
-
-    def result(self):
-
-        average = None
-        std_dev = None
-
-        if self.n > 0:
-            average = self.total / self.n
-
-        # Sample standard deviation (Excel STDEV.S)
-        if self.n > 1:
-            variance = (
-                self.n * self.squares - self.total ** 2
-            ) / (self.n * (self.n - 1))
-
-            std_dev = math.sqrt(variance)
-
-        return {
-            "n": self.n,
-            "avg": average,
-            "std": std_dev,
-            "min": self.lo,
-            "max": self.hi
-        }
-
-
-# Convert raw timestamp values into integers.
-# Missing timestamps are excluded from calculations.
-def timestamp(value):
-
-    if value is None:
-        return None
-
-    if value.strip().lower() in ("", "null", "n/a", "none"):
-        return None
-
-    value = int(value)
-
-    return value if value > 0 else None
-
-
-# --------------------------------------------------
-# Analyze a completed performance test
-# --------------------------------------------------
-
-def analyze(path, rate, batch):
-
-    stats = {
-        metric: Stats()
-        for metric in DELTAS
-    }
-
-    hist = {
-        metric: Counter()
-        for metric in METRICS
-    }
-
-    counts = Counter()
-
-    windows = defaultdict(
-        lambda: {
-            metric: Stats()
-            for metric in METRICS
-        }
-    )
-
-    sample = []
-    rng = random.Random(42)
-
-    seen = 0
-    origin = None
-    volume = 0
-
-    print(f"Analyzing test rate: {rate:,} records/sec")
-    print(f"Reading file: {path.name}")
-
-    # Read the CSV one record at a time.
-    with path.open(
-        encoding="utf-8-sig",
-        newline=""
-    ) as file:
-
-        reader = csv.DictReader(file)
-
-        for volume, row in enumerate(reader, 1):
-
-            status = row["status"].strip()
-            counts[status] += 1
-
-            start = timestamp(row[C])
-
-            if start is not None:
-                origin = (
-                    start if origin is None
-                    else min(origin, start)
-                )
-
-            # Only calculate latency statistics for
-            # successfully observed records.
-            if status == "OBSERVED":
-
-                ts = {
-                    column: timestamp(row[column])
-                    for column in (C, D, E, G, H)
-                }
-
-                # Calculate all six timestamp deltas.
-                values = {}
-
-                for metric, (end, begin) in DELTAS.items():
-
-                    if (
-                        ts[end] is not None
-                        and ts[begin] is not None
-                    ):
-                        values[metric] = ts[end] - ts[begin]
-
-                    else:
-                        values[metric] = None
-
-                # Update running statistics and histograms.
-                for metric, value in values.items():
-
-                    if value is None:
-                        continue
-
-                    stats[metric].add(value)
-
-                    if metric in METRICS:
-
-                        width = METRICS[metric][1]
-
-                        bucket = (value // width) * width
-
-                        hist[metric][bucket] += 1
-
-                        # Group records into one-minute windows.
-                        if start is not None:
-
-                            minute = start // 60000
-
-                            windows[minute][metric].add(value)
-
-                # Keep a representative sample for scatter plots.
-                # Statistics above still use all observed records.
-                if values["target_read"] is not None:
-
-                    seen += 1
-
-                    point = [
-                        volume,
-                        start,
-                        values["target_read"]
-                    ]
-
-                    if len(sample) < 5000:
-                        sample.append(point)
-
-                    else:
-                        index = rng.randrange(seen)
-
-                        if index < 5000:
-                            sample[index] = point
-
-            # Display progress for large test files.
-            if volume % 1000000 == 0:
-
-                print(
-                    f"{volume:,} records processed",
-                    flush=True
-                )
-
-    # Finalize statistical calculations.
-    result = {
-        metric: stat.result()
-        for metric, stat in stats.items()
-    }
-
-    # Identify the most frequently occurring mode bucket.
-    for metric, histogram in hist.items():
-
-        bucket = (
-            max(
-                histogram,
-                key=lambda key: (histogram[key], -key)
-            )
-            if histogram else None
-        )
-
-        width = METRICS[metric][1]
-
-        result[metric]["mode"] = (
-            f"{bucket}-{bucket + width - 1}"
-            if bucket is not None else None
-        )
-
-    # Prepare time-series results.
-    time_series = []
-
-    if origin is not None:
-
-        for minute, metrics in sorted(windows.items()):
-
-            time_series.append([
-                minute - origin // 60000,
-                {
-                    metric: stat.result()
-                    for metric, stat in metrics.items()
-                }
-            ])
-
-    print(f"Finished processing {volume:,} records")
-
-    return {
-        "rate": rate,
-        "batch": batch,
-        "volume": volume,
-        "status": dict(counts),
-        "stats": result,
-        "hist": {
-            metric: sorted(histogram.items())
-            for metric, histogram in hist.items()
-        },
-        "windows": time_series,
-        "sample": sorted(sample),
-        "origin": origin
-    }
-
-
-# --------------------------------------------------
-# Prepare results for Excel
-# --------------------------------------------------
-
-def prepare_report():
-
-    # Load previously calculated results so that older
-    # CSV files do not need to be processed again.
-    results = sorted(
-        (
-            json.loads(path.read_text(encoding="utf-8"))
-            for path in CACHE.glob("rate_*.json")
+(values as list, bucketWidth as number) as record =>
+let
+    CleanValues =
+        List.RemoveNulls(
+            List.Transform(values, each try Number.From(_) otherwise null)
         ),
-        key=lambda result: result["rate"]
-    )
-
-    for result in results:
-
-        result["chart_hist"] = {}
-
-        for metric, (_, width) in METRICS.items():
-
-            buckets = result["hist"][metric]
-            merged = Counter()
-
-            if buckets:
-
-                # Reduce the number of chart categories for
-                # large distributions. This does not change
-                # the original mode or statistical results.
-                span = (
-                    buckets[-1][0]
-                    - buckets[0][0]
-                    + width
-                )
-
-                step = width * max(
-                    1,
-                    math.ceil(span / (width * 200))
-                )
-
-                for bucket, count in buckets:
-
-                    new_bucket = (bucket // step) * step
-
-                    merged[new_bucket] += count
-
-                result["chart_hist"][metric] = [
-                    [f"{bucket} to {bucket + step - 1}", count]
-                    for bucket, count in sorted(merged.items())
-                ]
-
-            else:
-                result["chart_hist"][metric] = []
-
-        # Full histograms remain in the individual cache files.
-        del result["hist"]
-
-    payload = CACHE / "excel_report.json"
-
-    payload.write_text(
-        json.dumps(results, allow_nan=False),
-        encoding="utf-8"
-    )
-
-    return payload
-
-
-# --------------------------------------------------
-# Main execution
-# --------------------------------------------------
-
-def main():
-
-    parser = argparse.ArgumentParser(
-        description="RDI Performance Test Analysis"
-    )
-
-    parser.add_argument(
-        "csv",
-        type=Path,
-        nargs="?"
-    )
-
-    parser.add_argument(
-        "--batch",
-        type=int,
-        default=1
-    )
-
-    parser.add_argument(
-        "--workbook",
-        type=Path,
-        help="Existing Excel workbook"
-    )
-
-    args = parser.parse_args()
-
-    CACHE.mkdir(exist_ok=True)
-
-    # Automatically find the existing Excel workbook.
-    candidates = [
-        path for path in ROOT.glob("*.xlsx")
-        if not path.name.startswith("~$")
+    Buckets =
+        List.Transform(
+            CleanValues,
+            each Number.RoundDown(_ / bucketWidth) * bucketWidth
+        ),
+    ModeStart =
+        if List.IsEmpty(Buckets) then null
+        else List.Min(List.Modes(Buckets)),
+    ModeResult =
+        if ModeStart = null then null
+        else Text.From(ModeStart) & "-" &
+             Text.From(ModeStart + bucketWidth - 1),
+    Result = [
+        Average = if List.IsEmpty(CleanValues) then null
+                  else List.Average(CleanValues),
+        Mode = ModeResult,
+        // Population standard deviation (STDEV.P)
+        StdDev = if List.IsEmpty(CleanValues) then null
+                 else List.StandardDeviation(CleanValues, 0),
+        Maximum = if List.IsEmpty(CleanValues) then null
+                  else List.Max(CleanValues),
+        Minimum = if List.IsEmpty(CleanValues) then null
+                  else List.Min(CleanValues)
     ]
+in
+    Result
 
-    if args.workbook:
-        workbook = args.workbook.resolve()
+Important: This uses population standard deviation (STDEV.P), not sample standard deviation (STDEV.S).
 
-    elif len(candidates) == 1:
-        workbook = candidates[0]
+2. Import your CSV
 
-    else:
-        parser.error(
-            'Specify the workbook using '
-            '--workbook "filename.xlsx"'
-        )
+For each test:
 
-    if not workbook.is_file():
-        parser.error("Workbook not found")
+* Save the CSV in your Analysis folder.
+* In Excel, select Data → Get Data → From Text/CSV.
+* Select your CSV.
+* Click Transform Data.
+* Rename the query to match the file, e.g. rate_1000.
+* Keep the raw data as a connection only. Do not load millions of rows into a worksheet.
 
-    # Process a new CSV if one was provided.
-    if args.csv:
+3. Calculate the four latency columns
 
-        match = re.fullmatch(
-            r"rate_(\d+)",
-            args.csv.stem
-        )
+In Power Query, select Add Column → Custom Column.
 
-        if not match:
-            parser.error(
-                "Name the CSV rate_1000.csv, for example"
+Create these four columns:
+
+Column name	Formula
+SQL Processing Time	[application_insert_confirmed] - [application_sql_created_at]
+RDI Processing Time	[system_redis_ingested_at] - [application_insert_confirmed]
+RDI-to-Target Delay	[application_target_db_observed] - [system_redis_ingested_at]
+Target DB Read Time	[application_target_db_observed] - [application_insert_confirmed]
+
+Use milliseconds.
+
+Filter status to OBSERVED before calculating the statistics.
+
+4. Calculate the statistics
+
+Create a reference to your filtered query and use the GetStats function on each column.
+
+Use these bucket widths for mode:
+
+Metric	Bucket width
+SQL Processing	10 ms
+RDI Processing	100 ms
+RDI-to-Target Delay	10 ms
+Target DB Read	100 ms
+
+For example:
+
+GetStats([SQL Processing Time], 10)
+
+Expand the resulting record to get:
+
+* Average
+* Mode
+* StdDev
+* Maximum
+* Minimum
+
+Repeat for the other three metrics.
+
+5. Create your summary table
+
+Your final summary should have one row per metric per test rate.
+
+Rate	Metric	Average	Mode	StdDev	Maximum	Minimum
+1	SQL Processing					
+1	RDI Processing					
+1	RDI-to-Target					
+1	Target DB Read					
+10	SQL Processing					
+
+Repeat for all eight rates.
+
+Append the results from each test into one query called AllRatesSummary.
+
+Load this summary into your existing Summary of Metrics worksheet.
+
+6. Create your charts
+
+Create a worksheet called Generated Charts.
+
+For each chart:
+
+* Select a cell in AllRatesSummary.
+* Select Insert → PivotChart.
+* Arrange the fields as shown below.
+* Choose the specified chart type.
+
+Chart 1 – Average Latency by Processing Rate
+
+* Axis: Rate
+* Legend: Metric
+* Values: Average
+* Type: Line with markers
+    Chart 2 – Latency Variability
+* Axis: Rate
+* Legend: Metric
+* Values: StdDev
+* Type: Line with markers
+    Chart 3 – Maximum Latency
+* Axis: Rate
+* Legend: Metric
+* Values: Maximum
+* Type: Line with markers
+    Chart 4 – Latency Distribution
+* Source: Grouped latency buckets
+* Axis: Latency Bucket
+* Values: Record Count
+* Type: Clustered Column
+    Chart 5 – Target DB Read Time Over Test Duration
+* Axis: Elapsed Minute
+* Values: Average and Maximum Target DB Read Time
+* Type: Line with markers
+
+7. Repeat for every test
+
+Your workflow should be:
+
+Completed test CSV
+
+Power Query calculations
+
+GetStats function
+
+Four metric summaries
+
+Append to AllRatesSummary
+
+Refresh Excel charts
+
+My recommendation: Start with one 1,000 records/sec CSV and make sure the summary and charts work. Then repeat with the remaining rates. Power Query can be memory-intensive with very large files, so test refresh performance before scaling to your 50-million-record test.
+
+No! GetStats is not built into Power Query. It’s a custom function that we’re creating ourselves. You only need to create it once, and then you can reuse it for every test.
+
+Here is the complete code.
+
+Create the GetStats function
+
+* Open Excel.
+* Go to Data → Get Data → From Other Sources → Blank Query.
+* In Power Query Editor, select Home → Advanced Editor.
+* Delete everything in the editor.
+* Paste this code:
+
+(values as list, bucketWidth as number) as record =>
+let
+    // Convert values to numbers and exclude blanks.
+    CleanValues =
+        List.RemoveNulls(
+            List.Transform(
+                values,
+                each try Number.From(_) otherwise null
             )
+        ),
+    // Calculate average, maximum and minimum.
+    AverageValue =
+        if List.IsEmpty(CleanValues) then null
+        else List.Average(CleanValues),
+    MaximumValue =
+        if List.IsEmpty(CleanValues) then null
+        else List.Max(CleanValues),
+    MinimumValue =
+        if List.IsEmpty(CleanValues) then null
+        else List.Min(CleanValues),
+    // Population standard deviation (STDEV.P).
+    PopulationStdDev =
+        if List.IsEmpty(CleanValues) then null
+        else
+            let
+                Mean = List.Average(CleanValues),
+                SquaredDifferences =
+                    List.Transform(
+                        CleanValues,
+                        each Number.Power(_ - Mean, 2)
+                    )
+            in
+                Number.Sqrt(List.Average(SquaredDifferences)),
+    // Group values into latency buckets for mode.
+    Buckets =
+        List.Transform(
+            CleanValues,
+            each Number.RoundDown(_ / bucketWidth) * bucketWidth
+        ),
+    // Count occurrences of each bucket.
+    BucketTable =
+        if List.IsEmpty(Buckets) then
+            #table({"Bucket", "Count"}, {})
+        else
+            Table.Group(
+                Table.FromList(
+                    Buckets,
+                    Splitter.SplitByNothing(),
+                    {"Bucket"}
+                ),
+                {"Bucket"},
+                {{"Count", each Table.RowCount(_), Int64.Type}}
+            ),
+    // Find the most frequent bucket.
+    ModeResult =
+        if Table.IsEmpty(BucketTable) then
+            null
+        else
+            let
+                HighestCount = List.Max(BucketTable[Count]),
+                MostFrequent =
+                    Table.SelectRows(
+                        BucketTable,
+                        each [Count] = HighestCount
+                    ),
+                LowestMode = List.Min(MostFrequent[Bucket])
+            in
+                Text.From(LowestMode) & "-" &
+                Text.From(LowestMode + bucketWidth),
+    // Return all statistics.
+    Result = [
+        Average = AverageValue,
+        Mode = ModeResult,
+        StdDev = PopulationStdDev,
+        Maximum = MaximumValue,
+        Minimum = MinimumValue,
+        RecordCount = List.Count(CleanValues)
+    ]
+in
+    Result
 
-        rate = int(match.group(1))
+* Click Done.
+* Rename the query GetStats.
+* Make sure Power Query recognizes it as a function (the fx symbol should appear beside its name).
+* Select Close & Load To → Only Create Connection.
 
-        result = analyze(
-            args.csv,
-            rate,
-            args.batch
-        )
+How to use it
 
-        # Save the completed analysis for future reports.
-        destination = CACHE / f"rate_{rate}.json"
-        temporary = destination.with_suffix(".tmp")
+Whenever you want to analyze a column, call:
 
-        temporary.write_text(
-            json.dumps(result, allow_nan=False),
-            encoding="utf-8"
-        )
+GetStats([SQL Processing Time], 10)
 
-        temporary.replace(destination)
+Or:
 
-    if not list(CACHE.glob("rate_*.json")):
-        parser.error("No completed tests to report")
+GetStats([RDI Processing Time], 100)
 
-    # Combine current and previously processed results.
-    payload = prepare_report()
+The returned record contains:
 
-    print("Updating Excel workbook...")
+Field	Result
+Average	Mean latency
+Mode	Most frequent latency bucket
+StdDev	Population standard deviation
+Maximum	Highest latency
+Minimum	Lowest latency
+RecordCount	Number of valid observations
 
-    # Use PowerShell to communicate with installed Excel.
-    subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(ROOT / "generate_excel.ps1"),
-            "-WorkbookPath",
-            str(workbook),
-            "-ResultsPath",
-            str(payload)
-        ],
-        check=True
-    )
+A note on mode: This calculates the most frequent bucket, not the most frequent exact timestamp difference. If multiple buckets tie, it selects the lowest one.
 
-    print(f"Updated workbook: {workbook.name}")
-    print("Analysis complete.")
-
-
-if __name__ == "__main__":
-    main()
+You now have a reusable custom statistics function. You won’t need to recreate it for each processing rate.
